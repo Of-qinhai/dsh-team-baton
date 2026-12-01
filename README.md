@@ -18,7 +18,9 @@ is licensed under [MIT](LICENSE).
 
 ## Optional Feishu dispatch
 
-Server 0.2.1 and plugin 0.5.1 provide an opt-in single-device task queue alongside the existing manual room handoffs. Feishu-bro admits authorized work-item URLs; an independently authenticated local worker claims jobs, fixes Git baselines, creates isolated worktrees, runs a DSH session, and returns delivery notifications and follow-up rounds. No default project or branch is inferred. The plugin's visual dispatch settings reuse local environment directories and explicitly select baseline and delivery branches; saved changes take effect after plugin reload, and credentials stay on the host. The automatic jobs dialog shows local preparation stages, safe failure diagnostics and session navigation, without retrying jobs needing review.
+Server 0.2.2 and plugin 0.6.0 provide an opt-in single-device task queue alongside the existing manual room handoffs. Feishu-bro admits authorized work-item URLs; an independently authenticated local worker claims jobs, fixes Git baselines, creates isolated worktrees, runs a DSH session, and returns delivery notifications and follow-up rounds. Visual settings explicitly select baseline and delivery branches, and credentials stay on the host. Automatic tasks show preparation stages, safe failure diagnostics and session navigation.
+
+With feishu-bro 0.2.1+, **结束并移除** ends a reviewed old job on the server before hiding it locally. Stop agent execution first; worktrees and sessions remain. Lost acknowledgements retry cancellation only. Send the work-item URL in a new Feishu message to create a fresh job after cancellation releases capacity and URL deduplication.
 
 See [server and bridge setup](docs/dispatch.md) and [local project configuration](dsh-baton/DISPATCH.md). Only the plugin is published to npm; the Rust server is deployed as a binary/container. Dispatch records and results persist independently of the original manual-task seven-day expiry policy and must be managed as private task data.
 

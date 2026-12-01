@@ -275,7 +275,7 @@ pub fn parse_request(text: &str) -> Result<Request, ProtocolError> {
                 environments: environments_field(data, &id)?.unwrap_or_default(),
             }
         }
-        "job.claim" | "job.update" | "job.inputs" | "job.inputAck" | "job.list" => {
+        "job.claim" | "job.update" | "job.cancel" | "job.inputs" | "job.inputAck" | "job.list" => {
             required_object(data, &id)?;
             RequestKind::Job {
                 action: ty.trim_start_matches("job.").to_owned(),
@@ -545,6 +545,29 @@ mod tests {
 
     fn parse(value: Value) -> Result<Request, ProtocolError> {
         parse_request(&value.to_string())
+    }
+
+    #[test]
+    fn job_cancel_dispatches_worker_data_and_requires_an_object() {
+        let data =
+            json!({"jobId":"job-a","round":2,"eventId":"cancel-a","workerToken":"a".repeat(40)});
+        let request = parse(json!({"id":"cancel","type":"job.cancel","data":data})).unwrap();
+        assert_eq!(request.id, "cancel");
+        assert_eq!(
+            request.kind,
+            RequestKind::Job {
+                action: "cancel".into(),
+                data
+            }
+        );
+        for data in [Value::Null, json!([]), json!("cancel")] {
+            assert_eq!(
+                parse(json!({"id":"cancel","type":"job.cancel","data":data}))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidRequest
+            );
+        }
     }
 
     #[test]

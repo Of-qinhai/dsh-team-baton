@@ -696,7 +696,7 @@ impl Dispatch {
             return Err("forbidden");
         }
         match action {
-            "update" => {
+            "update" | "cancel" => {
                 let round = data
                     .get("round")
                     .and_then(Value::as_i64)
@@ -705,14 +705,25 @@ impl Dispatch {
                     return Err("stale_round");
                 }
                 let event_id = identifier(&data, "eventId")?;
-                let status = field(&data, "status", 32)?;
-                let text = field(&data, "text", 12000)?;
+                let (status, text, manifest) = if action == "cancel" {
+                    (
+                        "cancelled",
+                        "任务已由本机操作者结束，可重新发送工作项链接创建新任务。",
+                        None,
+                    )
+                } else {
+                    (
+                        field(&data, "status", 32)?,
+                        field(&data, "text", 12000)?,
+                        data.get("manifest"),
+                    )
+                };
                 let kind = if status == "needs_review" {
                     "failed"
                 } else {
                     status
                 };
-                if let Some(manifest) = data.get("manifest") {
+                if let Some(manifest) = manifest {
                     validate_manifest(manifest)?;
                     if current.get("manifest").is_some_and(|old| old != manifest) {
                         return Err("baseline_changed");
@@ -732,8 +743,8 @@ impl Dispatch {
                         || value["round"] != round
                         || value["kind"] != kind
                         || value["text"] != text
-                        || (data.get("manifest").is_some()
-                            && current.get("manifest") != data.get("manifest"))
+                        || (manifest.is_some() && current.get("manifest") != manifest)
+                        || (action == "cancel" && current["status"] != "cancelled")
                     {
                         return Err("conflict");
                     }
@@ -746,12 +757,19 @@ impl Dispatch {
                         matches!(previous, "claimed" | "running" | "awaiting_input")
                     }
                     "delivered" => previous == "running",
+                    "cancelled" => {
+                        action == "cancel"
+                            && matches!(
+                                previous,
+                                "claimed" | "running" | "awaiting_input" | "needs_review"
+                            )
+                    }
                     _ => false,
                 };
                 if !valid {
                     return Err("invalid_transition");
                 }
-                if let Some(manifest) = data.get("manifest") {
+                if let Some(manifest) = manifest {
                     sql(transaction.execute(
                         "UPDATE dispatch_jobs SET manifest=?1 WHERE id=?2",
                         params![manifest.to_string(), id],
@@ -898,6 +916,338 @@ mod tests {
                 params![id, project, status, body.to_string(), worker, created],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn cancel_active_jobs_is_idempotent_and_preserves_ownership_manifest_and_audit() {
+        for status in ["claimed", "running", "awaiting_input", "needs_review"] {
+            let service = service();
+            insert_job(&service, "job-a", "demo", status, "worker-a", 1);
+            {
+                let connection = service.connection.lock().unwrap();
+                connection
+                    .execute(
+                        "UPDATE dispatch_jobs SET manifest=?1 WHERE id='job-a'",
+                        [manifest().to_string()],
+                    )
+                    .unwrap();
+                event(
+                    &connection,
+                    "prior-event",
+                    &job(&connection, "job-a").unwrap(),
+                    "running",
+                    "prior audit",
+                )
+                .unwrap();
+            }
+            let data = json!({"jobId":"job-a","round":1,"eventId":"cancel-a","workerToken":"a".repeat(40)});
+            let cancelled = service
+                .worker_authenticated("worker-a", "cancel", data.clone())
+                .unwrap();
+            assert_eq!(cancelled["job"]["status"], "cancelled");
+            assert_eq!(cancelled["job"]["worker"], "worker-a");
+            assert_eq!(cancelled["job"]["project"], "demo");
+            assert_eq!(cancelled["job"]["round"], 1);
+            assert_eq!(cancelled["job"]["manifest"], manifest());
+            service
+                .bridge("notificationClaim", json!({"eventId":"cancel-a"}))
+                .unwrap();
+            service
+                .bridge("ack", json!({"eventId":"cancel-a"}))
+                .unwrap();
+            assert_eq!(
+                service
+                    .worker_authenticated("worker-a", "cancel", data)
+                    .unwrap(),
+                cancelled
+            );
+            let connection = service.connection.lock().unwrap();
+            let (payload, state): (String, String) = connection
+                .query_row(
+                    "SELECT payload,state FROM dispatch_events WHERE id='cancel-a'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let payload: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(
+                payload,
+                json!({"id":"cancel-a","jobId":"job-a","round":1,"kind":"cancelled","text":"任务已由本机操作者结束，可重新发送工作项链接创建新任务。","source":cancelled["job"]["source"]})
+            );
+            assert_eq!(state, "sent");
+            assert_eq!(
+                connection
+                    .query_row("SELECT COUNT(*) FROM dispatch_events", [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+            assert!(connection
+                .query_row(
+                    "SELECT payload FROM dispatch_events WHERE id='prior-event'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap()
+                .contains("prior audit"));
+        }
+    }
+
+    #[test]
+    fn cancel_requires_installation_token_ownership_project_and_valid_round_event() {
+        let mut service = service();
+        insert_job(&service, "job-a", "demo", "needs_review", "worker-a", 1);
+        let data =
+            json!({"jobId":"job-a","round":1,"eventId":"cancel-a","workerToken":"a".repeat(40)});
+        for token in [None, Some(json!("wrong")), Some(json!("b".repeat(40)))] {
+            let mut invalid = data.clone();
+            invalid.as_object_mut().unwrap().remove("workerToken");
+            if let Some(token) = token {
+                invalid["workerToken"] = token;
+            }
+            assert_eq!(
+                service.worker_authenticated("worker-a", "cancel", invalid),
+                Err("auth_failed")
+            );
+        }
+        let mut other_worker = data.clone();
+        other_worker["workerToken"] = json!("b".repeat(40));
+        assert_eq!(
+            service.worker_authenticated("worker-b", "cancel", other_worker),
+            Err("forbidden")
+        );
+        for round in [json!(0), json!(2), json!(-1)] {
+            let mut invalid = data.clone();
+            invalid["round"] = round;
+            assert_eq!(
+                service.worker_authenticated("worker-a", "cancel", invalid),
+                Err("stale_round")
+            );
+        }
+        for (key, value) in [
+            ("round", Value::Null),
+            ("round", json!("1")),
+            ("round", json!(1.5)),
+            ("eventId", Value::Null),
+            ("eventId", json!("")),
+            ("eventId", json!("cancel:1")),
+            ("eventId", json!("x".repeat(257))),
+        ] {
+            let mut invalid = data.clone();
+            invalid[key] = value;
+            assert_eq!(
+                service.worker_authenticated("worker-a", "cancel", invalid),
+                Err("invalid_request")
+            );
+        }
+        for key in ["round", "eventId"] {
+            let mut invalid = data.clone();
+            invalid.as_object_mut().unwrap().remove(key);
+            assert_eq!(
+                service.worker_authenticated("worker-a", "cancel", invalid),
+                Err("invalid_request")
+            );
+        }
+        revoke_demo(&mut service);
+        assert_eq!(
+            service.worker_authenticated("worker-a", "cancel", data),
+            Err("forbidden")
+        );
+        let connection = service.connection.lock().unwrap();
+        assert_eq!(job(&connection, "job-a").unwrap()["status"], "needs_review");
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM dispatch_events", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn cancel_event_id_collisions_reject_without_partial_writes() {
+        for (key, value) in [
+            ("jobId", json!("other-job")),
+            ("round", json!(2)),
+            ("kind", json!("failed")),
+            ("text", json!("other text")),
+        ] {
+            let service = service();
+            insert_job(&service, "job-a", "demo", "needs_review", "worker-a", 1);
+            let mut payload = json!({"id":"collision","jobId":"job-a","round":1,"kind":"cancelled","text":"任务已由本机操作者结束，可重新发送工作项链接创建新任务。"});
+            payload[key] = value;
+            service
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO dispatch_events VALUES('collision',?1,?2,'pending',1)",
+                    params![payload["jobId"].as_str(), payload.to_string()],
+                )
+                .unwrap();
+            let data = json!({"jobId":"job-a","round":1,"eventId":"collision","workerToken":"a".repeat(40)});
+            assert_eq!(
+                service.worker_authenticated("worker-a", "cancel", data.clone()),
+                Err("conflict")
+            );
+            let mut stale = data;
+            stale["round"] = json!(2);
+            assert_eq!(
+                service.worker_authenticated("worker-a", "cancel", stale),
+                Err("stale_round")
+            );
+            let connection = service.connection.lock().unwrap();
+            assert_eq!(job(&connection, "job-a").unwrap()["status"], "needs_review");
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT payload FROM dispatch_events WHERE id='collision'",
+                        [],
+                        |row| row.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                payload.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_rejects_queued_and_terminal_jobs_without_a_matching_cancel_event() {
+        for status in ["queued", "delivered", "failed", "completed", "cancelled"] {
+            let service = service();
+            insert_job(&service, "job-a", "demo", status, "worker-a", 1);
+            assert_eq!(service.worker_authenticated("worker-a", "cancel", json!({"jobId":"job-a","round":1,"eventId":"cancel-a","workerToken":"a".repeat(40)})), Err("invalid_transition"));
+            let connection = service.connection.lock().unwrap();
+            assert_eq!(job(&connection, "job-a").unwrap()["status"], status);
+            assert_eq!(
+                connection
+                    .query_row("SELECT COUNT(*) FROM dispatch_events", [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_releases_url_and_worker_without_reopening_old_submits_or_followups() {
+        let service = service();
+        let id = submit(&service, "old-request")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":"running","status":"running","text":"running","manifest":manifest()})).unwrap();
+        service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":"waiting","status":"awaiting_input","text":"waiting"})).unwrap();
+        let old_input = json!({"requestId":"old-input","replyTo":"old-request","source":{"chatId":"chat-a","messageId":"old-input","senderId":"user-a"},"text":"continue"});
+        service.bridge("input", old_input.clone()).unwrap();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        service.worker("worker-a", "update", json!({"jobId":id,"round":2,"eventId":"review","status":"needs_review","text":"needs review"})).unwrap();
+        let cancel =
+            json!({"jobId":id,"round":2,"eventId":"cancel-a","workerToken":"a".repeat(40)});
+        let cancelled = service
+            .worker_authenticated("worker-a", "cancel", cancel.clone())
+            .unwrap()["job"]
+            .clone();
+        assert_eq!(
+            service.bridge("input", old_input).unwrap()["job"],
+            cancelled
+        );
+        for target in [
+            json!({"jobId":id}),
+            json!({"replyTo":"old-request"}),
+            json!({"replyTo":"old-input"}),
+        ] {
+            let mut input = json!({"requestId":"late-input","source":{"chatId":"chat-a","messageId":"late-input","senderId":"user-a"},"text":"late followup"});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(target.as_object().unwrap().clone());
+            assert_eq!(service.bridge("input", input), Err("job_busy"));
+        }
+        let next = submit(&service, "new-request");
+        assert_eq!(next["created"], true);
+        assert_ne!(next["job"]["id"], id);
+        assert_eq!(next["job"]["round"], 1);
+        assert_eq!(next["job"]["status"], "queued");
+        assert_eq!(next["job"]["workItemUrl"], cancelled["workItemUrl"]);
+        assert_eq!(
+            submit(&service, "old-request"),
+            json!({"job":cancelled,"created":false})
+        );
+        let claimed = service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        assert_eq!(claimed["job"]["id"], next["job"]["id"]);
+        assert_eq!(claimed["recovery"], false);
+        assert_eq!(
+            service
+                .worker_authenticated("worker-a", "cancel", cancel)
+                .unwrap()["job"],
+            cancelled
+        );
+        assert_eq!(
+            service.worker_authenticated(
+                "worker-a",
+                "cancel",
+                json!({"jobId":id,"round":1,"eventId":"cancel-a","workerToken":"a".repeat(40)})
+            ),
+            Err("stale_round")
+        );
+        assert_eq!(
+            service.worker_authenticated(
+                "worker-a",
+                "cancel",
+                json!({"jobId":id,"round":2,"eventId":"new-cancel","workerToken":"a".repeat(40)})
+            ),
+            Err("invalid_transition")
+        );
+        assert_eq!(service.worker("worker-a", "update", json!({"jobId":id,"round":2,"eventId":"late-update","status":"running","text":"late"})), Err("invalid_transition"));
+        let connection = service.connection.lock().unwrap();
+        assert_eq!(job(&connection, &id).unwrap(), cancelled);
+        for (table, count) in [
+            ("dispatch_jobs", 2),
+            ("dispatch_inputs", 1),
+            ("dispatch_requests", 3),
+            ("dispatch_replies", 3),
+            ("dispatch_events", 7),
+        ] {
+            assert_eq!(
+                connection
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                count,
+                "{table}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_releases_server_capacity_at_the_active_job_limit() {
+        let service = service();
+        insert_job(&service, "job-a", "demo", "needs_review", "worker-a", 1);
+        for number in 0..199 {
+            insert_job(
+                &service,
+                &format!("active-{number}"),
+                "demo",
+                "running",
+                "worker-b",
+                number,
+            );
+        }
+        let request = json!({"requestId":"new-url","source":{"chatId":"chat-a","messageId":"new-url","senderId":"user-a"},"text":"new task","workItemUrl":"https://project.feishu.cn/demo/issue/detail/456"});
+        assert_eq!(
+            service.bridge("submit", request.clone()),
+            Err("capacity_exceeded")
+        );
+        service.worker_authenticated("worker-a", "cancel", json!({"jobId":"job-a","round":1,"eventId":"cancel-a","workerToken":"a".repeat(40)})).unwrap();
+        assert_eq!(service.bridge("submit", request).unwrap()["created"], true);
     }
 
     #[test]
@@ -1234,6 +1584,7 @@ mod tests {
         for action in [
             "job.claim",
             "job.update",
+            "job.cancel",
             "job.inputs",
             "job.inputAck",
             "job.list",
@@ -1292,6 +1643,15 @@ mod tests {
         assert_eq!(listed["data"]["jobs"][0]["id"], id);
         assert!(!listed.to_string().contains(&worker_token));
         assert!(!listed.to_string().contains("workerToken"));
+        let cancelled = call(
+            &mut client,
+            "job.cancel",
+            json!({"jobId":id,"round":2,"eventId":"cancel-ws","workerToken":worker_token}),
+        )
+        .await;
+        assert_eq!(cancelled["data"]["job"]["status"], "cancelled");
+        assert!(!cancelled.to_string().contains(&worker_token));
+        assert!(!cancelled.to_string().contains("workerToken"));
         client.close(None).await.unwrap();
         server.abort();
     }
