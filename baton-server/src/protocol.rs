@@ -144,6 +144,10 @@ pub enum RequestKind {
     TaskDelete {
         task_id: String,
     },
+    Job {
+        action: String,
+        data: Value,
+    },
     Ping,
 }
 
@@ -269,6 +273,13 @@ pub fn parse_request(text: &str) -> Result<Request, ProtocolError> {
             let data = required_object(data, &id)?;
             RequestKind::EnvSet {
                 environments: environments_field(data, &id)?.unwrap_or_default(),
+            }
+        }
+        "job.claim" | "job.update" | "job.inputs" | "job.inputAck" | "job.list" => {
+            required_object(data, &id)?;
+            RequestKind::Job {
+                action: ty.trim_start_matches("job.").to_owned(),
+                data: data.cloned().unwrap_or(Value::Null),
             }
         }
         "ping" => {

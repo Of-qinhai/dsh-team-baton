@@ -16,6 +16,12 @@ not a public service.
 Publication notes are in [PUBLICATION.md](PUBLICATION.md) (Chinese). This project
 is licensed under [MIT](LICENSE).
 
+## Optional Feishu dispatch
+
+Server 0.2.1 and plugin 0.3.1 add an opt-in single-device task queue alongside the existing manual room handoffs. Feishu-bro admits authorized work-item URLs; an independently authenticated local worker claims jobs, fixes Git baselines, creates isolated worktrees, runs a DSH session, and returns delivery notifications and follow-up rounds. No default project or branch is inferred.
+
+See [server and bridge setup](docs/dispatch.md) and [local project configuration](dsh-baton/DISPATCH.md). Only the plugin is published to npm; the Rust server is deployed as a binary/container. Dispatch records and results persist independently of the original manual-task seven-day expiry policy and must be managed as private task data.
+
 ## Repository layout
 
 | Path | Contents |

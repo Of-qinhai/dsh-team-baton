@@ -8,19 +8,29 @@ OUT="$ROOT/dist/dsh-baton-$VERSION"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/locale"
-cp "$ROOT/dsh-baton/index.js" "$ROOT/dsh-baton/client.js" "$ROOT/dsh-baton/connection.js" "$ROOT/dsh-baton/session.js" "$OUT/"
 cp "$ROOT/dsh-baton/package.json" "$ROOT/dsh-baton/icon.svg" "$OUT/"
 cp "$ROOT/LICENSE" "$OUT/LICENSE"
 cp "$ROOT/dsh-baton/locale/"*.json "$OUT/locale/"
 
 # Strip dev-only scripts/dependencies so a teammate install pulls nothing extra.
-node - "$OUT/package.json" <<'NODE'
+node - "$OUT/package.json" "$ROOT/dsh-baton" "$OUT" <<'NODE'
 const fs = require('fs')
+const nodePath = require('path')
 const path = process.argv[2]
 const pkg = JSON.parse(fs.readFileSync(path, 'utf8'))
+const source = process.argv[3]
+const output = process.argv[4]
+for (const entry of pkg.files) {
+  if (entry === 'cordis.patch.yml' || entry === 'locale/*.json') continue
+  if (entry.includes('..') || nodePath.isAbsolute(entry) || /secret|identity|state\.json|projects\.json/i.test(entry)) throw new Error('unsafe package entry')
+  const origin = nodePath.join(source, entry)
+  if (fs.lstatSync(origin).isSymbolicLink() || !fs.statSync(origin).isFile()) throw new Error('package entries must be ordinary runtime files')
+  fs.mkdirSync(nodePath.dirname(nodePath.join(output, entry)), { recursive: true })
+  fs.copyFileSync(origin, nodePath.join(output, entry))
+}
 delete pkg.scripts
 delete pkg.devDependencies
-pkg.files = ['index.js', 'client.js', 'connection.js', 'session.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'INSTALL.md', 'LICENSE']
+pkg.files = [...new Set([...pkg.files, 'INSTALL.md'])]
 fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n')
 NODE
 

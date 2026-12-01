@@ -33,6 +33,7 @@ const AUTH_FAILURE_LIMIT: u32 = 10;
 
 pub struct AppState {
     pub store: Arc<Store>,
+    pub dispatch: Option<Arc<crate::dispatch::Dispatch>>,
     registry: Arc<Registry>,
     secret: Arc<str>,
     limits: Arc<RateLimiter>,
@@ -49,6 +50,7 @@ impl AppState {
     ) -> Self {
         Self {
             store,
+            dispatch: None,
             registry: Arc::new(Registry::default()),
             secret,
             limits: Arc::new(RateLimiter::default()),
@@ -644,6 +646,32 @@ async fn handle_request(
                     close
                 }
                 Err(error) => respond_store_error(&id, tx, error),
+            }
+        }
+        RequestKind::Job { action, data } => {
+            let Some(dispatch) = state.dispatch.clone() else {
+                return send_error(tx, Some(&id), ErrorCode::Forbidden);
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                dispatch.worker_authenticated(&identity.user_id, &action, data)
+            })
+            .await;
+            match result {
+                Ok(Ok(data)) => send_data(tx, &id, data),
+                Ok(Err(code)) => {
+                    let error = match code {
+                        "forbidden" => ErrorCode::Forbidden,
+                        "auth_failed" => ErrorCode::Forbidden,
+                        "not_found" => ErrorCode::NotFound,
+                        "dispatch_unavailable" => ErrorCode::Internal,
+                        "invalid_request" | "invalid_action" | "invalid_manifest" => {
+                            ErrorCode::InvalidRequest
+                        }
+                        _ => ErrorCode::Conflict,
+                    };
+                    send_error(tx, Some(&id), error)
+                }
+                Err(_) => send_error(tx, Some(&id), ErrorCode::Internal),
             }
         }
         RequestKind::Ping => send_data(tx, &id, json!({})),

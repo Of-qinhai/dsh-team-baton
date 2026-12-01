@@ -1,3 +1,4 @@
+mod dispatch;
 mod protocol;
 mod store;
 mod ws;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -208,17 +209,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let state = Arc::new(AppState::new(
+    let dispatch = dispatch::Dispatch::from_env(&config.db_path).map_err(std::io::Error::other)?;
+    let mut app_state = AppState::new(
         store.clone(),
         config.secret.clone(),
         config.trusted_proxies.clone(),
         shutdown_rx.clone(),
-    ));
+    );
+    app_state.dispatch = dispatch;
+    let state = Arc::new(app_state);
     let mut cleanup = tokio::spawn(cleanup_loop(store, shutdown_rx));
 
     let app = Router::new()
         .route("/ws", get(ws::ws_handler))
         .route("/healthz", get(healthz))
+        .route("/api/dispatch", post(dispatch::handler))
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
         .with_state(state.clone());
 
     let listener = TcpListener::bind(config.bind).await?;

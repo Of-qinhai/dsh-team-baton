@@ -1,0 +1,1530 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use rand::{distributions::Alphanumeric, Rng};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{protocol::now_ms, ws::AppState};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Project {
+    key: String,
+    url_prefixes: Vec<String>,
+    chat_ids: Vec<String>,
+    sender_ids: Vec<String>,
+    worker_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    projects: Vec<Project>,
+    #[serde(default, rename = "workerTokens")]
+    worker_tokens: HashMap<String, String>,
+}
+
+pub struct Dispatch {
+    connection: Mutex<Connection>,
+    token: String,
+    settings: Settings,
+}
+
+fn field<'a>(value: &'a Value, key: &str, max: usize) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && text.len() <= max)
+        .ok_or("invalid_request")
+}
+
+fn identifier(value: &Value, key: &str) -> Result<String> {
+    let text = field(value, key, 256)?;
+    if !text
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("invalid_request");
+    }
+    Ok(text.to_owned())
+}
+
+fn link(value: &str) -> Result<(String, String)> {
+    if value.len() > 4096 || value.contains(['@', '\\', '#']) {
+        return Err("invalid_url");
+    }
+    let uri = value
+        .parse::<axum::http::Uri>()
+        .map_err(|_| "invalid_url")?;
+    if uri.scheme_str() != Some("https") || uri.port_u16().is_some_and(|port| port != 443) {
+        return Err("invalid_url");
+    }
+    let host = uri
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or("invalid_url")?
+        .to_ascii_lowercase();
+    let path = uri.path().to_owned();
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f")
+        || lower.contains("%2e")
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err("invalid_url");
+    }
+    Ok((host, path))
+}
+
+fn prefix_matches(prefix: &str, value: &str) -> bool {
+    match (link(prefix), link(value)) {
+        (Ok((prefix_host, prefix_path)), Ok((host, path))) => {
+            let prefix_path = prefix_path.trim_end_matches('/');
+            host == prefix_host
+                && (path == prefix_path || path.starts_with(&format!("{prefix_path}/")))
+        }
+        _ => false,
+    }
+}
+
+fn sql<T>(value: rusqlite::Result<T>) -> Result<T> {
+    value.map_err(|_| "dispatch_unavailable")
+}
+
+fn source(data: &Value) -> Result<Value> {
+    let value = data.get("source").ok_or("invalid_request")?;
+    let mut result = json!({"chatId":identifier(value,"chatId")?,"messageId":identifier(value,"messageId")?,"senderId":identifier(value,"senderId")?});
+    if value.get("rootId").is_some_and(|root| !root.is_null()) {
+        result["rootId"] = json!(identifier(value, "rootId")?);
+    }
+    Ok(result)
+}
+
+fn job(connection: &Connection, id: &str) -> Result<Value> {
+    sql(connection
+        .query_row(
+            "SELECT id,project,status,round,body,worker,manifest FROM dispatch_jobs WHERE id=?1",
+            [id],
+            |row| {
+                let body: String = row.get(4)?;
+                let mut value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                value["id"] = row.get::<_, String>(0)?.into();
+                value["project"] = row.get::<_, String>(1)?.into();
+                value["status"] = row.get::<_, String>(2)?.into();
+                value["round"] = row.get::<_, i64>(3)?.into();
+                value["worker"] =
+                    serde_json::to_value(row.get::<_, Option<String>>(5)?).unwrap_or(Value::Null);
+                let manifest: Option<String> = row.get(6)?;
+                if let Some(manifest) = manifest {
+                    value["manifest"] = serde_json::from_str(&manifest).unwrap_or(Value::Null);
+                }
+                Ok(value)
+            },
+        )
+        .optional())?
+    .ok_or("not_found")
+}
+
+fn event(connection: &Connection, id: &str, job: &Value, kind: &str, text: &str) -> Result<()> {
+    let payload = json!({"id":id,"jobId":job["id"],"round":job["round"],"kind":kind,"text":text,"source":job["source"]});
+    sql(connection.execute("INSERT INTO dispatch_events(id,job_id,payload,state,created_at) VALUES(?1,?2,?3,'pending',?4)",params![id,job["id"].as_str(),payload.to_string(),now_ms()]))?;
+    Ok(())
+}
+
+fn token_matches(expected: &str, supplied: &str) -> bool {
+    let expected = expected.as_bytes();
+    let supplied = supplied.as_bytes();
+    let mut difference = expected.len() ^ supplied.len();
+    for (index, byte) in expected.iter().enumerate() {
+        difference |= usize::from(*byte ^ supplied.get(index).copied().unwrap_or(0));
+    }
+    difference == 0
+}
+
+fn active_job(
+    connection: &Connection,
+    project: &str,
+    source: &Value,
+    url: &str,
+    excluding: Option<&str>,
+) -> Result<Option<Value>> {
+    let mut statement = sql(connection.prepare("SELECT id FROM dispatch_jobs WHERE project=?1 AND status NOT IN ('failed','cancelled','completed','delivered') AND (?2 IS NULL OR id<>?2) ORDER BY created_at"))?;
+    let ids = sql(statement.query_map(params![project, excluding], |row| row.get::<_, String>(0)))?;
+    let canonical = link(url)?;
+    for id in ids {
+        let candidate = job(connection, &sql(id)?)?;
+        if candidate["source"]["chatId"] == source["chatId"]
+            && candidate["workItemUrl"]
+                .as_str()
+                .and_then(|url| link(url).ok())
+                .as_ref()
+                == Some(&canonical)
+        {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn validate_manifest(manifest: &Value) -> Result<()> {
+    let object = manifest
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .ok_or("invalid_manifest")?;
+    let repositories = object
+        .get("repositories")
+        .and_then(Value::as_array)
+        .filter(|repositories| !repositories.is_empty() && repositories.len() <= 20)
+        .ok_or("invalid_manifest")?;
+    if manifest.to_string().len() > 16384 {
+        return Err("invalid_manifest");
+    }
+    let mut keys = HashSet::new();
+    for repository in repositories {
+        let object = repository
+            .as_object()
+            .filter(|object| object.len() == 6)
+            .ok_or("invalid_manifest")?;
+        let key = field(repository, "key", 64).map_err(|_| "invalid_manifest")?;
+        if !keys.insert(key)
+            || matches!(key, "." | "..")
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err("invalid_manifest");
+        }
+        for name in ["baseRef", "targetRef", "branch"] {
+            let reference = field(repository, name, 1024).map_err(|_| "invalid_manifest")?;
+            if reference.starts_with(['/', '\\', '-'])
+                || reference.contains(['\\', ':'])
+                || reference
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+                || reference
+                    .split('/')
+                    .any(|segment| matches!(segment, "" | "." | ".."))
+            {
+                return Err("invalid_manifest");
+            }
+        }
+        let sha = field(repository, "sha", 64).map_err(|_| "invalid_manifest")?;
+        if !matches!(sha.len(), 40 | 64)
+            || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || object.get("writable").and_then(Value::as_bool).is_none()
+        {
+            return Err("invalid_manifest");
+        }
+    }
+    Ok(())
+}
+
+impl Dispatch {
+    pub fn from_env(path: &Path) -> Result<Option<Arc<Self>>> {
+        let token = std::env::var("BATON_BRIDGE_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let config = std::env::var("BATON_DISPATCH_CONFIG")
+            .ok()
+            .filter(|value| !value.is_empty());
+        match (token, config) {
+            (None, None) => Ok(None),
+            (Some(token), Some(path_config)) => {
+                let bytes = std::fs::read(path_config).map_err(|_| "dispatch_config_unreadable")?;
+                if bytes.len() > 65536 {
+                    return Err("dispatch_config_too_large");
+                }
+                let settings =
+                    serde_json::from_slice(&bytes).map_err(|_| "dispatch_config_invalid")?;
+                Ok(Some(Arc::new(Self::open(path, token, settings)?)))
+            }
+            _ => Err("dispatch_config_incomplete"),
+        }
+    }
+
+    fn open(path: impl AsRef<Path>, token: String, settings: Value) -> Result<Self> {
+        if token.len() < 32 {
+            return Err("dispatch_token_invalid");
+        }
+        let settings: Settings =
+            serde_json::from_value(settings).map_err(|_| "dispatch_config_invalid")?;
+        if settings.projects.len() > 20 {
+            return Err("dispatch_config_invalid");
+        }
+        let mut keys = std::collections::HashSet::new();
+        for project in &settings.projects {
+            if project.key.is_empty()
+                || project.key.len() > 64
+                || !keys.insert(&project.key)
+                || !project
+                    .key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                || [
+                    &project.chat_ids,
+                    &project.sender_ids,
+                    &project.worker_ids,
+                    &project.url_prefixes,
+                ]
+                .iter()
+                .any(|items| items.is_empty() || items.len() > 100)
+                || project
+                    .url_prefixes
+                    .iter()
+                    .any(|prefix| link(prefix).is_err())
+                || project.worker_ids.iter().any(|worker| {
+                    settings
+                        .worker_tokens
+                        .get(worker)
+                        .is_none_or(|token| token.trim().chars().count() < 32)
+                })
+            {
+                return Err("dispatch_config_invalid");
+            }
+        }
+        let connection = sql(Connection::open(path))?;
+        sql(connection.busy_timeout(Duration::from_millis(500)))?;
+        sql(connection.execute_batch("PRAGMA journal_mode=WAL;
+          CREATE TABLE IF NOT EXISTS dispatch_jobs(id TEXT PRIMARY KEY,project TEXT NOT NULL,status TEXT NOT NULL,round INTEGER NOT NULL,body TEXT NOT NULL,worker TEXT,manifest TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS dispatch_requests(id TEXT PRIMARY KEY,job_id TEXT NOT NULL,body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS dispatch_inputs(id TEXT PRIMARY KEY,job_id TEXT NOT NULL,round INTEGER NOT NULL,text TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS dispatch_events(id TEXT PRIMARY KEY,job_id TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL,created_at INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS dispatch_replies(chat_id TEXT NOT NULL,message_id TEXT NOT NULL,job_id TEXT NOT NULL,PRIMARY KEY(chat_id,message_id));
+          CREATE INDEX IF NOT EXISTS dispatch_job_queue ON dispatch_jobs(status,created_at);
+          CREATE INDEX IF NOT EXISTS dispatch_notifications ON dispatch_events(state,created_at);"))?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+            token,
+            settings,
+        })
+    }
+
+    fn project(&self, key: &str) -> Result<&Project> {
+        self.settings
+            .projects
+            .iter()
+            .find(|project| project.key == key)
+            .ok_or("project_not_configured")
+    }
+
+    fn authorize(&self, project: &Project, source: &Value) -> Result<()> {
+        if !project
+            .chat_ids
+            .iter()
+            .any(|id| Some(id.as_str()) == source["chatId"].as_str())
+            || !project
+                .sender_ids
+                .iter()
+                .any(|id| Some(id.as_str()) == source["senderId"].as_str())
+        {
+            return Err("forbidden");
+        }
+        Ok(())
+    }
+
+    fn request_existing(connection: &Connection, id: &str, data: &Value) -> Result<Option<Value>> {
+        let existing: Option<(String, String)> = sql(connection
+            .query_row(
+                "SELECT job_id,body FROM dispatch_requests WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional())?;
+        match existing {
+            Some((job_id, body))
+                if serde_json::from_str::<Value>(&body).ok().as_ref() == Some(data) =>
+            {
+                Ok(Some(job(connection, &job_id)?))
+            }
+            Some(_) => Err("conflict"),
+            None => Ok(None),
+        }
+    }
+
+    pub fn bridge(&self, action: &str, data: Value) -> Result<Value> {
+        if data.to_string().len() > 32768 {
+            return Err("invalid_request");
+        }
+        let mut connection = self.connection.lock().map_err(|_| "dispatch_unavailable")?;
+        match action {
+            "submit" => {
+                let source = source(&data)?;
+                let request = identifier(&data, "requestId")?;
+                let text = field(&data, "text", 8192)?;
+                let url = field(&data, "workItemUrl", 4096)?;
+                link(url)?;
+                let candidates: Vec<_> = self
+                    .settings
+                    .projects
+                    .iter()
+                    .filter(|project| {
+                        project
+                            .url_prefixes
+                            .iter()
+                            .any(|prefix| prefix_matches(prefix, url))
+                    })
+                    .collect();
+                if candidates.len() != 1 {
+                    return Err("project_not_configured");
+                }
+                let project = candidates[0];
+                self.authorize(project, &source)?;
+                let transaction =
+                    sql(connection
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+                if let Some(job) = Self::request_existing(&transaction, &request, &data)? {
+                    return Ok(json!({"job":job,"created":false}));
+                }
+                let existing = active_job(&transaction, &project.key, &source, url, None)?;
+                let (job, created) = if let Some(job) = existing {
+                    (job, false)
+                } else {
+                    let count:i64=sql(transaction.query_row("SELECT COUNT(*) FROM dispatch_jobs WHERE status NOT IN ('completed','cancelled','failed','delivered')",[],|row|row.get(0)))?;
+                    if count >= 200 {
+                        return Err("capacity_exceeded");
+                    }
+                    let suffix: String = rand::thread_rng()
+                        .sample_iter(&Alphanumeric)
+                        .take(20)
+                        .map(char::from)
+                        .collect();
+                    let id = format!("job-{suffix}");
+                    let body = json!({"text":text,"workItemUrl":url,"source":source});
+                    sql(transaction.execute(
+                        "INSERT INTO dispatch_jobs VALUES(?1,?2,'queued',1,?3,NULL,NULL,?4,?4)",
+                        params![id, project.key, body.to_string(), now_ms()],
+                    ))?;
+                    (job(&transaction, &id)?, true)
+                };
+                sql(transaction.execute(
+                    "INSERT INTO dispatch_requests VALUES(?1,?2,?3)",
+                    params![request, job["id"].as_str(), data.to_string()],
+                ))?;
+                sql(transaction.execute(
+                    "INSERT OR IGNORE INTO dispatch_replies VALUES(?1,?2,?3)",
+                    params![
+                        source["chatId"].as_str(),
+                        source["messageId"].as_str(),
+                        job["id"].as_str()
+                    ],
+                ))?;
+                sql(transaction.commit())?;
+                Ok(json!({"job":job,"created":created}))
+            }
+            "input" => {
+                let source = source(&data)?;
+                let request = identifier(&data, "requestId")?;
+                let text = field(&data, "text", 8192)?;
+                let transaction =
+                    sql(connection
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+                let explicit = data
+                    .get("jobId")
+                    .filter(|value| !value.is_null())
+                    .map(|_| identifier(&data, "jobId"))
+                    .transpose()?;
+                let reply = if data.get("replyTo").is_some_and(|value| !value.is_null()) {
+                    let reply = identifier(&data, "replyTo")?;
+                    Some(sql(transaction.query_row("SELECT job_id FROM dispatch_replies WHERE chat_id=?1 AND message_id=?2",params![source["chatId"].as_str(),reply],|row|row.get::<_,String>(0)).optional())?.ok_or("not_found")?)
+                } else {
+                    None
+                };
+                let id = match (explicit, reply) {
+                    (Some(explicit), Some(reply)) if explicit != reply => return Err("conflict"),
+                    (Some(id), _) | (_, Some(id)) => id,
+                    (None, None) => return Err("invalid_request"),
+                };
+                let current = job(&transaction, &id)?;
+                self.authorize(
+                    self.project(current["project"].as_str().ok_or("dispatch_unavailable")?)?,
+                    &source,
+                )?;
+                if current["source"]["chatId"] != source["chatId"] {
+                    return Err("forbidden");
+                }
+                if let Some(existing) = Self::request_existing(&transaction, &request, &data)? {
+                    return Ok(json!({"job":existing}));
+                }
+                if !matches!(
+                    current["status"].as_str(),
+                    Some("awaiting_input" | "delivered" | "failed")
+                ) {
+                    return Err("job_busy");
+                }
+                if active_job(
+                    &transaction,
+                    current["project"].as_str().ok_or("dispatch_unavailable")?,
+                    &source,
+                    current["workItemUrl"]
+                        .as_str()
+                        .ok_or("dispatch_unavailable")?,
+                    Some(&id),
+                )?
+                .is_some()
+                {
+                    return Err("conflict");
+                }
+                let round = current["round"].as_i64().ok_or("dispatch_unavailable")? + 1;
+                sql(transaction.execute(
+                    "INSERT INTO dispatch_inputs VALUES(?1,?2,?3,?4,0)",
+                    params![request, id, round, text],
+                ))?;
+                sql(transaction.execute(
+                    "INSERT INTO dispatch_requests VALUES(?1,?2,?3)",
+                    params![request, id, data.to_string()],
+                ))?;
+                sql(transaction.execute(
+                    "INSERT OR IGNORE INTO dispatch_replies VALUES(?1,?2,?3)",
+                    params![source["chatId"].as_str(), source["messageId"].as_str(), id],
+                ))?;
+                sql(transaction.execute(
+                    "UPDATE dispatch_jobs SET status='queued',round=?1,updated_at=?2 WHERE id=?3",
+                    params![round, now_ms(), id],
+                ))?;
+                let job = job(&transaction, &id)?;
+                sql(transaction.commit())?;
+                Ok(json!({"job":job}))
+            }
+            "bind" => {
+                let source = source(&data)?;
+                let id = identifier(&data, "jobId")?;
+                let message = identifier(&data, "messageId")?;
+                let current = job(&connection, &id)?;
+                self.authorize(
+                    self.project(current["project"].as_str().ok_or("dispatch_unavailable")?)?,
+                    &source,
+                )?;
+                if current["source"]["chatId"] != source["chatId"] {
+                    return Err("forbidden");
+                }
+                sql(connection.execute(
+                    "INSERT OR IGNORE INTO dispatch_replies VALUES(?1,?2,?3)",
+                    params![source["chatId"].as_str(), message, id],
+                ))?;
+                Ok(json!({"ok":true}))
+            }
+            "notifications" => {
+                let limit = data
+                    .get("limit")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(20)
+                    .clamp(1, 20);
+                let mut statement=sql(connection.prepare("SELECT payload FROM dispatch_events WHERE state='pending' ORDER BY created_at,rowid LIMIT ?1"))?;
+                let texts = sql(statement.query_map([limit], |row| row.get::<_, String>(0)))?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                let mut events = Vec::new();
+                let mut bytes = "{\"events\":[]}".len();
+                for text in sql(texts)? {
+                    let value: Value =
+                        serde_json::from_str(&text).map_err(|_| "dispatch_unavailable")?;
+                    let size = value.to_string().len() + usize::from(!events.is_empty());
+                    if bytes + size > 240 * 1024 {
+                        break;
+                    }
+                    bytes += size;
+                    events.push(value);
+                }
+                Ok(json!({"events":events}))
+            }
+            "notificationClaim" => {
+                let id = identifier(&data, "eventId")?;
+                let changed = sql(connection.execute(
+                    "UPDATE dispatch_events SET state='sending' WHERE id=?1 AND state='pending'",
+                    [id],
+                ))?;
+                Ok(json!({"claimed":changed==1}))
+            }
+            "notificationRetry" => {
+                let id = identifier(&data, "eventId")?;
+                sql(connection.execute(
+                    "UPDATE dispatch_events SET state='pending' WHERE id=?1 AND state='sending'",
+                    [id],
+                ))?;
+                Ok(json!({"ok":true}))
+            }
+            "ack" => {
+                let id = identifier(&data, "eventId")?;
+                let transaction = sql(connection.transaction())?;
+                let (payload, job_id): (String, String) = sql(transaction
+                    .query_row(
+                        "SELECT payload,job_id FROM dispatch_events WHERE id=?1",
+                        [&id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional())?
+                .ok_or("not_found")?;
+                if let Some(message) = data.get("messageId").filter(|message| !message.is_null()) {
+                    let message = message
+                        .as_str()
+                        .filter(|text| !text.is_empty() && text.len() <= 256)
+                        .ok_or("invalid_request")?;
+                    let payload: Value =
+                        serde_json::from_str(&payload).map_err(|_| "dispatch_unavailable")?;
+                    sql(transaction.execute(
+                        "INSERT OR IGNORE INTO dispatch_replies VALUES(?1,?2,?3)",
+                        params![payload["source"]["chatId"].as_str(), message, job_id],
+                    ))?;
+                }
+                sql(transaction
+                    .execute("UPDATE dispatch_events SET state='sent' WHERE id=?1", [id]))?;
+                sql(transaction.commit())?;
+                Ok(json!({"ok":true}))
+            }
+            _ => Err("invalid_action"),
+        }
+    }
+
+    pub fn worker_authenticated(
+        &self,
+        worker: &str,
+        action: &str,
+        mut data: Value,
+    ) -> Result<Value> {
+        if data.to_string().len() > 32768 {
+            return Err("invalid_request");
+        }
+        let supplied = data
+            .as_object_mut()
+            .ok_or("invalid_request")?
+            .remove("workerToken")
+            .ok_or("auth_failed")?;
+        let supplied = supplied.as_str().ok_or("auth_failed")?;
+        let expected = self
+            .settings
+            .worker_tokens
+            .get(worker)
+            .ok_or("auth_failed")?;
+        if !token_matches(expected, supplied) {
+            return Err("auth_failed");
+        }
+        self.worker(worker, action, data)
+    }
+
+    pub fn worker(&self, worker: &str, action: &str, data: Value) -> Result<Value> {
+        if data.to_string().len() > 32768 {
+            return Err("invalid_request");
+        }
+        let allowed: Vec<_> = self
+            .settings
+            .projects
+            .iter()
+            .filter(|project| project.worker_ids.iter().any(|id| id == worker))
+            .map(|project| project.key.as_str())
+            .collect();
+        if allowed.is_empty() {
+            return Err("forbidden");
+        }
+        let mut connection = self.connection.lock().map_err(|_| "dispatch_unavailable")?;
+        if action == "claim" {
+            let projects = data
+                .get("projects")
+                .and_then(Value::as_array)
+                .filter(|projects| projects.len() <= 20)
+                .ok_or("invalid_request")?;
+            let transaction = sql(
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            )?;
+            let active:Option<String>=sql(transaction.query_row("SELECT id FROM dispatch_jobs WHERE worker=?1 AND status IN ('claimed','running','awaiting_input','needs_review') ORDER BY created_at LIMIT 1",[worker],|row|row.get(0)).optional())?;
+            if let Some(id) = active {
+                let current = job(&transaction, &id)?;
+                if !allowed.contains(&current["project"].as_str().unwrap_or("")) {
+                    return Err("forbidden");
+                }
+                return Ok(json!({"job":current,"recovery":true}));
+            }
+            let mut statement=sql(transaction.prepare("SELECT id FROM dispatch_jobs WHERE status='queued' AND (worker IS NULL OR worker=?1) ORDER BY created_at LIMIT 200"))?;
+            let ids = sql(statement.query_map([worker], |row| row.get::<_, String>(0)))?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            let ids = sql(ids)?;
+            drop(statement);
+            for id in ids {
+                let current = job(&transaction, &id)?;
+                let project = current["project"].as_str().ok_or("dispatch_unavailable")?;
+                if !allowed.contains(&project)
+                    || !projects.iter().any(|value| value.as_str() == Some(project))
+                {
+                    continue;
+                }
+                sql(transaction.execute("UPDATE dispatch_jobs SET worker=?1,status='claimed',updated_at=?2 WHERE id=?3 AND status='queued'",params![worker,now_ms(),id]))?;
+                let current = job(&transaction, &id)?;
+                event(
+                    &transaction,
+                    &format!("{}-claimed-{}", id, current["round"]),
+                    &current,
+                    "claimed",
+                    "本机 Agent 已接单，正在准备独立工作区。",
+                )?;
+                sql(transaction.commit())?;
+                return Ok(json!({"job":current,"recovery":false}));
+            }
+            return Ok(json!({"job":null}));
+        }
+        if action == "list" {
+            let placeholders = vec!["?"; allowed.len()].join(",");
+            let query = format!("SELECT id FROM dispatch_jobs WHERE worker=? AND project IN ({placeholders}) ORDER BY created_at DESC LIMIT 20");
+            let mut statement = sql(connection.prepare(&query))?;
+            let parameters = std::iter::once(worker).chain(allowed.iter().copied());
+            let ids = sql(
+                statement.query_map(rusqlite::params_from_iter(parameters), |row| {
+                    row.get::<_, String>(0)
+                }),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>();
+            return Ok(
+                json!({"jobs":sql(ids)?.iter().map(|id|job(&connection,id)).collect::<Result<Vec<_>>>()?}),
+            );
+        }
+        let id = identifier(&data, "jobId")?;
+        let transaction =
+            sql(connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+        let current = job(&transaction, &id)?;
+        if current["worker"].as_str() != Some(worker)
+            || !allowed.contains(&current["project"].as_str().unwrap_or(""))
+        {
+            return Err("forbidden");
+        }
+        match action {
+            "update" => {
+                let round = data
+                    .get("round")
+                    .and_then(Value::as_i64)
+                    .ok_or("invalid_request")?;
+                if current["round"].as_i64() != Some(round) {
+                    return Err("stale_round");
+                }
+                let event_id = identifier(&data, "eventId")?;
+                let status = field(&data, "status", 32)?;
+                let text = field(&data, "text", 12000)?;
+                let kind = if status == "needs_review" {
+                    "failed"
+                } else {
+                    status
+                };
+                if let Some(manifest) = data.get("manifest") {
+                    validate_manifest(manifest)?;
+                    if current.get("manifest").is_some_and(|old| old != manifest) {
+                        return Err("baseline_changed");
+                    }
+                }
+                let existing: Option<String> = sql(transaction
+                    .query_row(
+                        "SELECT payload FROM dispatch_events WHERE id=?1",
+                        [&event_id],
+                        |row| row.get(0),
+                    )
+                    .optional())?;
+                if let Some(existing) = existing {
+                    let value: Value =
+                        serde_json::from_str(&existing).map_err(|_| "dispatch_unavailable")?;
+                    if value["jobId"] != current["id"]
+                        || value["round"] != round
+                        || value["kind"] != kind
+                        || value["text"] != text
+                        || (data.get("manifest").is_some()
+                            && current.get("manifest") != data.get("manifest"))
+                    {
+                        return Err("conflict");
+                    }
+                    return Ok(json!({"job":current}));
+                }
+                let previous = current["status"].as_str().unwrap_or("");
+                let valid = match status {
+                    "running" => matches!(previous, "claimed" | "running"),
+                    "awaiting_input" | "failed" | "needs_review" => {
+                        matches!(previous, "claimed" | "running" | "awaiting_input")
+                    }
+                    "delivered" => previous == "running",
+                    _ => false,
+                };
+                if !valid {
+                    return Err("invalid_transition");
+                }
+                if let Some(manifest) = data.get("manifest") {
+                    sql(transaction.execute(
+                        "UPDATE dispatch_jobs SET manifest=?1 WHERE id=?2",
+                        params![manifest.to_string(), id],
+                    ))?;
+                }
+                sql(transaction.execute(
+                    "UPDATE dispatch_jobs SET status=?1,updated_at=?2 WHERE id=?3",
+                    params![status, now_ms(), id],
+                ))?;
+                let current = job(&transaction, &id)?;
+                event(&transaction, &event_id, &current, kind, text)?;
+                sql(transaction.commit())?;
+                Ok(json!({"job":current}))
+            }
+            "inputs" => {
+                let mut statement=sql(transaction.prepare("SELECT id,text,round FROM dispatch_inputs WHERE job_id=?1 AND acked=0 ORDER BY round LIMIT 20"))?;
+                let rows=sql(statement.query_map([&id],|row|Ok(json!({"id":row.get::<_,String>(0)?,"text":row.get::<_,String>(1)?,"round":row.get::<_,i64>(2)?}))))?.collect::<rusqlite::Result<Vec<_>>>();
+                Ok(json!({"inputs":sql(rows)?}))
+            }
+            "inputAck" => {
+                let input = identifier(&data, "inputId")?;
+                let changed = sql(transaction.execute(
+                    "UPDATE dispatch_inputs SET acked=1 WHERE id=?1 AND job_id=?2",
+                    params![input, id],
+                ))?;
+                if changed != 1 {
+                    return Err("not_found");
+                }
+                sql(transaction.commit())?;
+                Ok(json!({"ok":true}))
+            }
+            _ => Err("invalid_action"),
+        }
+    }
+}
+
+pub async fn handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let failure = |code: &'static str| {
+        let status = match code {
+            "forbidden" | "auth_failed" => StatusCode::FORBIDDEN,
+            "not_found" => StatusCode::NOT_FOUND,
+            "dispatch_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+            "conflict" | "job_busy" => StatusCode::CONFLICT,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (status, Json(json!({"error":code})))
+    };
+    let dispatch = state
+        .dispatch
+        .clone()
+        .ok_or_else(|| failure("dispatch_disabled"))?;
+    let supplied = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let expected = dispatch.token.as_bytes();
+    let supplied = supplied.as_bytes();
+    let mut difference = expected.len() ^ supplied.len();
+    for (index, byte) in expected.iter().enumerate() {
+        difference |= usize::from(*byte ^ supplied.get(index).copied().unwrap_or(0));
+    }
+    if difference != 0 {
+        return Err(failure("auth_failed"));
+    }
+    let action = field(&body, "action", 32).map_err(failure)?.to_owned();
+    let data = body.get("data").cloned().unwrap_or(json!({}));
+    let result = tokio::task::spawn_blocking(move || dispatch.bridge(&action, data))
+        .await
+        .map_err(|_| failure("dispatch_unavailable"))?;
+    result.map(Json).map_err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn service() -> Dispatch {
+        Dispatch::open(
+            ":memory:",
+            "test-bridge-key-of-at-least-32-bytes".into(),
+            json!({"projects":[{
+                "key":"demo","urlPrefixes":["https://project.feishu.cn/demo/"],
+                "chatIds":["chat-a"],"senderIds":["user-a"],"workerIds":["worker-a","worker-b"]
+            }],"workerTokens":{"worker-a":"a".repeat(40),"worker-b":"b".repeat(40)}}),
+        )
+        .unwrap()
+    }
+
+    fn submit(service: &Dispatch, key: &str) -> Value {
+        service.bridge("submit", json!({"requestId":key,"source":{"chatId":"chat-a","messageId":key,"senderId":"user-a"},
+            "text":"处理这个缺陷","workItemUrl":"https://project.feishu.cn/demo/issue/detail/123"})).unwrap()
+    }
+
+    #[test]
+    fn rejects_gateway_incompatible_event_ids_without_persisting_updates() {
+        let service = service();
+        let id = submit(&service, "request")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        for event_id in ["run:1", "run.1"] {
+            assert_eq!(service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":event_id,"status":"running","text":"running"})), Err("invalid_request"));
+        }
+        assert_eq!(
+            job(&service.connection.lock().unwrap(), &id).unwrap()["status"],
+            "claimed"
+        );
+        let events = service
+            .bridge("notifications", json!({"limit":20}))
+            .unwrap();
+        assert_eq!(events["events"].as_array().unwrap().len(), 1);
+        assert_eq!(events["events"][0]["kind"], "claimed");
+        assert!(service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":"run_1-ABC","status":"running","text":"running"})).is_ok());
+    }
+
+    fn manifest() -> Value {
+        json!({"repositories":[{"key":"web","baseRef":"refs/remotes/origin/main","targetRef":"refs/heads/main","sha":"a".repeat(40),"branch":"baton/job/web","writable":true}]})
+    }
+
+    fn insert_job(
+        service: &Dispatch,
+        id: &str,
+        project: &str,
+        status: &str,
+        worker: &str,
+        created: i64,
+    ) {
+        let body = json!({"text":"synthetic task","source":{"chatId":"chat-a","messageId":id,"senderId":"user-a"},"workItemUrl":"https://project.feishu.cn/demo/issue/detail/123"});
+        service
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO dispatch_jobs VALUES(?1,?2,?3,1,?4,?5,NULL,?6,?6)",
+                params![id, project, status, body.to_string(), worker, created],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn delivered_jobs_release_url_dedup_and_active_capacity() {
+        let service = service();
+        let first = submit(&service, "first");
+        let id = first["job"]["id"].as_str().unwrap();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":"running","status":"running","text":"running"})).unwrap();
+        service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":"delivered","status":"delivered","text":"done"})).unwrap();
+        assert_eq!(submit(&service, "first")["job"]["id"], id);
+        let next = submit(&service, "new-request");
+        assert_eq!(next["created"], true);
+        assert_ne!(next["job"]["id"], id);
+        for number in 0..200 {
+            insert_job(
+                &service,
+                &format!("done-{number}"),
+                "demo",
+                "delivered",
+                "worker-b",
+                number,
+            );
+        }
+        assert!(service.bridge("submit", json!({"requestId":"another-url","source":{"chatId":"chat-a","messageId":"another-url","senderId":"user-a"},"text":"another task","workItemUrl":"https://project.feishu.cn/demo/issue/detail/456"})).is_ok());
+    }
+
+    #[test]
+    fn reopening_terminal_jobs_rejects_another_active_canonical_url_without_partial_writes() {
+        for terminal in ["failed", "delivered"] {
+            let service = service();
+            let id = submit(&service, "old-request")["job"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            service
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE dispatch_jobs SET status=?1 WHERE id=?2",
+                    params![terminal, id],
+                )
+                .unwrap();
+            insert_job(&service, "replacement", "demo", "queued", "worker-b", 1);
+            let replacement_body = json!({"text":"replacement","source":{"chatId":"chat-a","messageId":"replacement","senderId":"user-a"},"workItemUrl":"https://PROJECT.FEISHU.CN:443/demo/issue/detail/123?view=other"});
+            service
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE dispatch_jobs SET body=?1 WHERE id='replacement'",
+                    [replacement_body.to_string()],
+                )
+                .unwrap();
+            let input = json!({"requestId":"new-input","jobId":id,"source":{"chatId":"chat-a","messageId":"new-input","senderId":"user-a"},"text":"resume"});
+            assert_eq!(service.bridge("input", input.clone()), Err("conflict"));
+            let connection = service.connection.lock().unwrap();
+            assert_eq!(job(&connection, &id).unwrap()["status"], terminal);
+            assert_eq!(job(&connection, &id).unwrap()["round"], 1);
+            for table in ["dispatch_inputs", "dispatch_requests"] {
+                let count: i64 = connection
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE id='new-input'"),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0);
+            }
+            connection
+                .execute(
+                    "UPDATE dispatch_jobs SET status='failed' WHERE id='replacement'",
+                    [],
+                )
+                .unwrap();
+            drop(connection);
+            assert_eq!(service.bridge("input", input).unwrap()["job"]["round"], 2);
+        }
+    }
+
+    #[test]
+    fn conflicting_explicit_and_reply_targets_are_rejected() {
+        let service = service();
+        let id = submit(&service, "source-a")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":"waiting","status":"awaiting_input","text":"waiting"})).unwrap();
+        service.bridge("submit", json!({"requestId":"source-b","source":{"chatId":"chat-a","messageId":"source-b","senderId":"user-a"},"text":"other task","workItemUrl":"https://project.feishu.cn/demo/issue/detail/456"})).unwrap();
+        let mut input = json!({"requestId":"followup","jobId":id,"replyTo":"source-b","source":{"chatId":"chat-a","messageId":"followup","senderId":"user-a"},"text":"continue"});
+        assert_eq!(service.bridge("input", input.clone()), Err("conflict"));
+        input["replyTo"] = json!("unknown-message");
+        assert_eq!(service.bridge("input", input.clone()), Err("not_found"));
+        input["replyTo"] = json!("source-a");
+        assert_eq!(service.bridge("input", input).unwrap()["job"]["round"], 2);
+    }
+
+    fn revoke_demo(service: &mut Dispatch) {
+        service.settings.projects[0].worker_ids = vec!["worker-b".into()];
+        service.settings.projects.push(serde_json::from_value(json!({"key":"other","urlPrefixes":["https://project.feishu.cn/other/"],"chatIds":["chat-a"],"senderIds":["user-a"],"workerIds":["worker-a"]})).unwrap());
+    }
+
+    #[test]
+    fn recovery_refuses_jobs_from_revoked_projects() {
+        let mut service = service();
+        submit(&service, "request");
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        revoke_demo(&mut service);
+        assert_eq!(
+            service.worker("worker-a", "claim", json!({"projects":["other"]})),
+            Err("forbidden")
+        );
+        assert_eq!(
+            service.worker("worker-a", "list", json!({})).unwrap()["jobs"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn job_list_filters_current_projects_before_enforcing_twenty_job_limit() {
+        let mut service = service();
+        revoke_demo(&mut service);
+        for number in 0..30 {
+            insert_job(
+                &service,
+                &format!("allowed-{number}"),
+                "other",
+                "delivered",
+                "worker-a",
+                number,
+            );
+            insert_job(
+                &service,
+                &format!("revoked-{number}"),
+                "demo",
+                "delivered",
+                "worker-a",
+                number + 100,
+            );
+        }
+        let result = service.worker("worker-a", "list", json!({})).unwrap();
+        let jobs = result["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 20);
+        assert!(jobs.iter().all(|job| job["project"] == "other"));
+        assert_eq!(jobs[0]["id"], "allowed-29");
+    }
+
+    #[test]
+    fn manifest_schema_rejects_private_metadata_paths_and_invalid_baselines_even_on_retries() {
+        let service = service();
+        let id = submit(&service, "request")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        let update = json!({"jobId":id,"round":1,"eventId":"run","status":"running","text":"running","manifest":manifest()});
+        service
+            .worker("worker-a", "update", update.clone())
+            .unwrap();
+        let mut invalid = vec![
+            Value::Null,
+            json!({"repositories":[]}),
+            json!({"repositories":manifest()["repositories"],"sessionId":"private"}),
+        ];
+        for (key, value) in [
+            ("key", json!("C:\\work\\repo")),
+            ("baseRef", json!("/private/repo")),
+            ("targetRef", json!("\\\\server\\share")),
+            ("branch", json!("file:///private/repo")),
+            ("sha", json!("abc123")),
+            ("writable", json!("yes")),
+            ("session", json!("private")),
+        ] {
+            let mut changed = manifest();
+            changed["repositories"][0][key] = value;
+            invalid.push(changed);
+        }
+        for missing in ["key", "baseRef", "targetRef", "sha", "branch", "writable"] {
+            let mut changed = manifest();
+            changed["repositories"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(missing);
+            invalid.push(changed);
+        }
+        for invalid_manifest in invalid {
+            let mut changed = update.clone();
+            changed["manifest"] = invalid_manifest;
+            assert_eq!(
+                service.worker("worker-a", "update", changed),
+                Err("invalid_manifest")
+            );
+        }
+        let mut changed = update;
+        changed["manifest"]["repositories"][0]["sha"] = json!("b".repeat(40));
+        assert_eq!(
+            service.worker("worker-a", "update", changed),
+            Err("baseline_changed")
+        );
+    }
+
+    #[test]
+    fn notification_batches_fit_240_kib_with_json_escaping_and_remain_pending() {
+        let service = service();
+        let id = submit(&service, "request")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        for number in 0..20 {
+            service.worker("worker-a", "update", json!({"jobId":id,"round":1,"eventId":format!("run-{number}"),"status":"running","text":"\0".repeat(4000)})).unwrap();
+        }
+        let first = service
+            .bridge("notifications", json!({"limit":20}))
+            .unwrap();
+        assert!(first.to_string().len() <= 240 * 1024);
+        let events = first["events"].as_array().unwrap();
+        assert!(!events.is_empty());
+        assert!(events.len() < 20);
+        assert_eq!(
+            service
+                .bridge("notifications", json!({"limit":20}))
+                .unwrap(),
+            first
+        );
+        for event in events {
+            assert_eq!(
+                service
+                    .bridge("notificationClaim", json!({"eventId":event["id"]}))
+                    .unwrap()["claimed"],
+                true
+            );
+        }
+        let next = service
+            .bridge("notifications", json!({"limit":20}))
+            .unwrap();
+        assert!(!next["events"].as_array().unwrap().is_empty());
+        assert!(next.to_string().len() <= 240 * 1024);
+    }
+
+    #[test]
+    fn worker_credentials_are_required_only_when_projects_are_enabled() {
+        assert!(Dispatch::open(":memory:", "x".repeat(40), json!({"projects":[]})).is_ok());
+        let mut settings = json!({"projects":[{"key":"demo","urlPrefixes":["https://project.feishu.cn/demo/"],"chatIds":["chat-a"],"senderIds":["user-a"],"workerIds":["worker-a"]}]});
+        assert!(matches!(
+            Dispatch::open(":memory:", "x".repeat(40), settings.clone()),
+            Err("dispatch_config_invalid")
+        ));
+        settings["workerTokens"] = json!({"worker-a":"short"});
+        assert!(Dispatch::open(":memory:", "x".repeat(40), settings.clone()).is_err());
+        settings["workerTokens"]["worker-a"] = json!("a".repeat(40));
+        assert!(Dispatch::open(":memory:", "x".repeat(40), settings.clone()).is_ok());
+        settings["projects"][0]["workerIds"] = json!(["worker-a", "worker-b"]);
+        assert!(Dispatch::open(":memory:", "x".repeat(40), settings.clone()).is_err());
+        settings["workerTokens"]["worker-b"] = json!("b".repeat(32));
+        assert!(Dispatch::open(":memory:", "x".repeat(40), settings).is_ok());
+    }
+
+    #[tokio::test]
+    async fn websocket_dispatch_requires_installation_token_on_every_job_action() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::net::SocketAddr;
+        use tokio_tungstenite::{
+            connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+        };
+
+        async fn call(
+            client: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+            action: &str,
+            data: Value,
+        ) -> Value {
+            client
+                .send(Message::Text(
+                    json!({"id":"request","type":action,"data":data}).to_string(),
+                ))
+                .await
+                .unwrap();
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), client.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Text(text) = message {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    if value["id"] == "request" {
+                        return value;
+                    }
+                }
+            }
+        }
+
+        let worker = "00000000-0000-0000-0000-00000000000a";
+        let other = "00000000-0000-0000-0000-00000000000b";
+        let worker_token = "a".repeat(40);
+        let other_token = "b".repeat(40);
+        let settings = json!({"projects":[{"key":"demo","urlPrefixes":["https://project.feishu.cn/demo/"],"chatIds":["chat-a"],"senderIds":["user-a"],"workerIds":[worker,other]}],"workerTokens":{(worker):worker_token,(other):other_token}});
+        let dispatch = Arc::new(Dispatch::open(":memory:", "bridge".repeat(8), settings).unwrap());
+        let id = submit(&dispatch, "source")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let store = Arc::new(crate::store::Store::open(Path::new(":memory:")).unwrap());
+        let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut state = AppState::new(store, "s".repeat(40).into(), Vec::new(), shutdown_rx);
+        state.dispatch = Some(dispatch.clone());
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(crate::ws::ws_handler))
+            .with_state(Arc::new(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        let (mut client, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
+        assert_eq!(call(&mut client,"hello",json!({"protocolVersion":1,"secret":"s".repeat(40),"userId":worker,"displayName":"synthetic"})).await["type"], "ok");
+        for action in [
+            "job.claim",
+            "job.update",
+            "job.inputs",
+            "job.inputAck",
+            "job.list",
+        ] {
+            for supplied in [Value::Null, json!("wrong"), json!(other_token)] {
+                let mut data = json!({"projects":["demo"],"jobId":id});
+                if !supplied.is_null() {
+                    data["workerToken"] = supplied;
+                }
+                let response = call(&mut client, action, data).await;
+                assert_eq!(response["code"], "forbidden");
+                assert!(!response.to_string().contains(&other_token));
+            }
+        }
+        assert_eq!(
+            call(&mut client, "room.create", json!({"name":"legacy room"})).await["type"],
+            "ok"
+        );
+        assert_eq!(
+            call(
+                &mut client,
+                "job.claim",
+                json!({"projects":["demo"],"workerToken":worker_token})
+            )
+            .await["data"]["job"]["id"],
+            id
+        );
+        assert_eq!(call(&mut client,"job.update",json!({"jobId":id,"round":1,"eventId":"waiting","status":"awaiting_input","text":"waiting","workerToken":worker_token})).await["type"], "ok");
+        dispatch.bridge("input",json!({"requestId":"input","jobId":id,"source":{"chatId":"chat-a","messageId":"input","senderId":"user-a"},"text":"continue"})).unwrap();
+        assert_eq!(
+            call(
+                &mut client,
+                "job.claim",
+                json!({"projects":["demo"],"workerToken":worker_token})
+            )
+            .await["data"]["job"]["round"],
+            2
+        );
+        let inputs = call(
+            &mut client,
+            "job.inputs",
+            json!({"jobId":id,"workerToken":worker_token}),
+        )
+        .await;
+        assert_eq!(inputs["data"]["inputs"][0]["id"], "input");
+        assert_eq!(
+            call(
+                &mut client,
+                "job.inputAck",
+                json!({"jobId":id,"inputId":"input","workerToken":worker_token})
+            )
+            .await["data"]["ok"],
+            true
+        );
+        let listed = call(&mut client, "job.list", json!({"workerToken":worker_token})).await;
+        assert_eq!(listed["data"]["jobs"][0]["id"], id);
+        assert!(!listed.to_string().contains(&worker_token));
+        assert!(!listed.to_string().contains("workerToken"));
+        client.close(None).await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn validates_source_and_exact_project_boundary() {
+        let service = service();
+        for (url, sender) in [
+            ("https://project.feishu.cn/demo-other/issue/123", "user-a"),
+            ("https://project.feishu.cn/demo/issue/123", "other-user"),
+            (
+                "https://project.feishu.cn.evil.test/demo/issue/123",
+                "user-a",
+            ),
+        ] {
+            assert!(service.bridge("submit", json!({"requestId":"r1","source":{"chatId":"chat-a","messageId":"m1","senderId":sender},"text":"task","workItemUrl":url})).is_err());
+        }
+        assert!(service
+            .worker("outsider", "claim", json!({"projects":["demo"]}))
+            .is_err());
+    }
+
+    #[test]
+    fn deduplicates_and_atomically_claims_one_task() {
+        let service = service();
+        let first = submit(&service, "request-1");
+        assert_eq!(submit(&service, "request-1")["created"], false);
+        assert_eq!(
+            submit(&service, "request-2")["job"]["id"],
+            first["job"]["id"]
+        );
+        let claimed = service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        assert_eq!(claimed["job"]["id"], first["job"]["id"]);
+        assert!(service
+            .worker("worker-b", "claim", json!({"projects":["demo"]}))
+            .unwrap()["job"]
+            .is_null());
+        assert_eq!(
+            service
+                .worker("worker-a", "claim", json!({"projects":["demo"]}))
+                .unwrap()["recovery"],
+            true
+        );
+    }
+
+    #[test]
+    fn checks_ownership_rounds_and_delivery_transitions() {
+        let service = service();
+        let job = submit(&service, "r1")["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        let update = json!({"jobId":job,"round":1,"eventId":"running-1","status":"running","text":"开始执行"});
+        assert!(service
+            .worker("worker-b", "update", update.clone())
+            .is_err());
+        service
+            .worker("worker-a", "update", update.clone())
+            .unwrap();
+        service.worker("worker-a", "update", update).unwrap();
+        service.worker("worker-a","update",json!({"jobId":job,"round":1,"eventId":"deliver-1","status":"delivered","text":"检查通过，等待验收"})).unwrap();
+        assert!(service
+            .worker(
+                "worker-a",
+                "update",
+                json!({"jobId":job,"round":1,"eventId":"late","status":"running","text":"late"})
+            )
+            .is_err());
+        assert!(service.bridge("input",json!({"requestId":"other","jobId":job,"source":{"chatId":"other-chat","messageId":"other","senderId":"user-a"},"text":"hijack"})).is_err());
+        let input = json!({"requestId":"followup","jobId":job,"source":{"chatId":"chat-a","messageId":"m2","senderId":"user-a"},"text":"补充边界测试"});
+        assert_eq!(
+            service.bridge("input", input.clone()).unwrap()["job"]["round"],
+            2
+        );
+        assert_eq!(service.bridge("input", input).unwrap()["job"]["round"], 2);
+        let next = service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        assert_eq!(next["job"]["round"], 2);
+        let inputs = service
+            .worker("worker-a", "inputs", json!({"jobId":job}))
+            .unwrap();
+        assert_eq!(inputs["inputs"].as_array().unwrap().len(), 1);
+        assert!(service
+            .worker(
+                "worker-a",
+                "update",
+                json!({"jobId":job,"round":1,"eventId":"stale","status":"delivered","text":"stale"})
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn persists_notification_claims_and_maps_reply_ids() {
+        let service = service();
+        let job = submit(&service, "r1")["job"]["id"].clone();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        let events = service
+            .bridge("notifications", json!({"limit":20}))
+            .unwrap();
+        let event = events["events"][0]["id"].clone();
+        assert_eq!(
+            service
+                .bridge("notificationClaim", json!({"eventId":event}))
+                .unwrap()["claimed"],
+            true
+        );
+        assert_eq!(
+            service
+                .bridge("notificationClaim", json!({"eventId":event}))
+                .unwrap()["claimed"],
+            false
+        );
+        assert!(
+            service.bridge("notifications", json!({})).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        service
+            .bridge("ack", json!({"eventId":event,"messageId":"bot-message"}))
+            .unwrap();
+        service.worker("worker-a","update",json!({"jobId":job,"round":1,"eventId":"waiting","status":"awaiting_input","text":"需要补充"})).unwrap();
+        let next=service.bridge("input",json!({"requestId":"r2","replyTo":"bot-message","source":{"chatId":"chat-a","messageId":"m2","senderId":"user-a"},"text":"补充说明"})).unwrap();
+        assert_eq!(next["job"]["id"], job);
+        assert_eq!(next["job"]["round"], 2);
+    }
+
+    #[test]
+    fn preserves_baseline_and_does_not_reexecute_uncertain_work_after_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "baton-dispatch-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let settings = json!({"projects":[{"key":"demo","urlPrefixes":["https://project.feishu.cn/demo/"],"chatIds":["chat-a"],"senderIds":["user-a"],"workerIds":["worker-a"]}],"workerTokens":{"worker-a":"a".repeat(40)}});
+        let token = "x".repeat(40);
+        let service = Dispatch::open(&path, token.clone(), settings.clone()).unwrap();
+        let id = submit(&service, "r1")["job"]["id"].clone();
+        service
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        service.worker("worker-a","update",json!({"jobId":id,"round":1,"eventId":"run","status":"running","text":"running","manifest":manifest()})).unwrap();
+        assert!(service.worker("worker-a","update",json!({"jobId":id,"round":1,"eventId":"change","status":"running","text":"running","manifest":{"repositories":[]}})).is_err());
+        let event = service.bridge("notifications", json!({})).unwrap()["events"][0]["id"].clone();
+        service
+            .bridge("notificationClaim", json!({"eventId":event}))
+            .unwrap();
+        drop(service);
+        let reopened = Dispatch::open(&path, token, settings).unwrap();
+        let recovered = reopened
+            .worker("worker-a", "claim", json!({"projects":["demo"]}))
+            .unwrap();
+        assert_eq!(recovered["recovery"], true);
+        assert_eq!(recovered["job"]["status"], "running");
+        assert_eq!(
+            recovered["job"]["manifest"]["repositories"][0]["sha"],
+            "a".repeat(40)
+        );
+        assert!(
+            reopened.bridge("notifications", json!({})).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["id"] != event)
+        );
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_workers_cannot_both_receive_the_task() {
+        let service = Arc::new(service());
+        submit(&service, "r1");
+        let handles: Vec<_> = ["worker-a", "worker-b"]
+            .into_iter()
+            .map(|worker| {
+                let service = service.clone();
+                std::thread::spawn(move || {
+                    service
+                        .worker(worker, "claim", json!({"projects":["demo"]}))
+                        .unwrap()
+                })
+            })
+            .collect();
+        let claims: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|reply| !reply["job"].is_null())
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_http_requires_its_own_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let store = Arc::new(crate::store::Store::open(Path::new(":memory:")).unwrap());
+        let mut state = AppState::new(store, "s".repeat(40).into(), Vec::new(), shutdown_rx);
+        state.dispatch = Some(Arc::new(service()));
+        let app = axum::Router::new()
+            .route("/api/dispatch", axum::routing::post(handler))
+            .with_state(Arc::new(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        for (token, expected) in [
+            ("wrong", "403"),
+            ("test-bridge-key-of-at-least-32-bytes", "200"),
+        ] {
+            let body = r#"{"action":"notifications","data":{}}"#;
+            let request=format!("POST /api/dispatch HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {expected}")));
+            assert!(!response.contains(token));
+        }
+        server.abort();
+    }
+}
